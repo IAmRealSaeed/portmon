@@ -17,6 +17,10 @@ Beside the ports it keeps the main interface's own byte counts per hour and day 
 that meters traffic sees, tunnels' overhead and unwatched ports included. And every interval it looks at who is
 connected to the listening ports: a port nobody watches that several addresses use is pointed out on the dashboard.
 
+Settings hold a backup (the whole database as one .db file) and its restore, for moving to another server: restoring
+brings the groups, ports and their traffic, and leaves what belongs to the machine (its resources, its interface
+totals, the password and the dashboard's own settings) as it was.
+
 Usage: portmon.py [--config /etc/portmon/config.json]      (python3 >= 3.8, stdlib only, needs `nft`)
        portmon.py --set-password                            (reads the password from stdin, stores a PBKDF2 hash)
 """
@@ -30,19 +34,21 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import socketserver
 import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "2.7"
+VERSION = "2.8"
 DEFAULTS = {"listen": "0.0.0.0", "port": 8800, "interval": 60, "utc_offset_minutes": 210, "db": "/var/lib/portmon/portmon.db",
             "tls_cert": "", "tls_key": "", "password_hash": "", "secret": "", "title": "مصرف پورت‌ها",
             "fonts": "/opt/portmon/fonts"}
@@ -965,6 +971,156 @@ def start_update(want):
     return {"ok": True}
 
 
+# ------------------------------------------------------------------ backup and restore
+# A backup is the whole database as one file. Restoring one, here or on another server, replaces what belongs to the
+# service: groups, ports and their traffic. What belongs to the machine stays as it is: its resource samples, its own
+# interface totals («ورودی سرور»), the counters' last readings (which mean nothing on another machine), and the
+# password, port and certificate, which live in the config file, not in the database.
+RESTORE_TABLES = ("groups", "ports", "port_groups", "usage_min", "usage_hour", "usage_day", "ignored_ports")
+RESTORE_NEED = {"ports": {"port"}, "usage_day": {"day", "port", "rx", "tx"}}   # what makes a file a portmon database
+BACKUP_MAX = 1 << 30
+RESTORE_LOCK = threading.Lock()
+
+
+def scratch_file(prefix):
+    """An empty file beside the database (the service may write there; /tmp is its own private one)."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=".db", dir=os.path.dirname(CFG["db"]))
+    os.close(fd)
+    return path
+
+
+def drop_file(path):
+    for p in (path, path + "-journal", path + "-wal", path + "-shm"):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+
+
+def snapshot(path):
+    """Copy the database, consistently while it is being written, into `path` as one file that stands on its own
+    (rollback journal, so no -wal beside it is needed)."""
+    try:
+        src, dst = db(), sqlite3.connect(path)
+        try:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            dst.close()
+            src.close()
+    except BaseException:
+        drop_file(path)
+        raise
+    return path
+
+
+def backup_name():
+    host = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname()).strip("-.") or "server"
+    return f"portmon-{host}-{local_now().strftime('%Y%m%d-%H%M')}.db"
+
+
+def save_upload(rfile, length):
+    """Write an upload of `length` bytes beside the database as it arrives, never whole in memory."""
+    path = scratch_file(".restore-")
+    try:
+        with open(path, "wb") as f:
+            left = length
+            while left:
+                chunk = rfile.read(min(left, 1 << 20))
+                if not chunk:
+                    raise ValueError("فایل کامل نرسید؛ دوباره بفرستید.")
+                f.write(chunk)
+                left -= len(chunk)
+    except BaseException:
+        drop_file(path)
+        raise
+    return path
+
+
+def backup_tables(path):
+    """{table: [its columns]} of the tables a restore takes from the file; ValueError for a file that is not a
+    sound portmon database. Any version's file is accepted: only the columns both sides have are copied."""
+    with open(path, "rb") as f:
+        if f.read(16) != b"SQLite format 3\x00":
+            raise ValueError("این فایل پشتیبان portmon نیست.")
+    try:
+        u = sqlite3.connect(path)
+        try:
+            u.execute("PRAGMA journal_mode=DELETE")   # a copy of a live file can still say WAL: make it stand alone
+            if u.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("فایل پشتیبان خراب است.")
+            have = {r[0] for r in u.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            cols = {t: [r[1] for r in u.execute(f'PRAGMA table_info("{t}")')] for t in RESTORE_TABLES if t in have}
+        finally:
+            u.close()
+    except sqlite3.DatabaseError:
+        raise ValueError("فایل خراب است یا پایگاه دادهٔ SQLite نیست.")
+    if any(not need <= set(cols.get(t, ())) for t, need in RESTORE_NEED.items()):
+        raise ValueError("این فایل پشتیبان portmon نیست.")
+    return cols
+
+
+def restore(path):
+    """Put the groups, ports and traffic of the backup at `path` in place of this server's, all in one transaction,
+    after keeping a copy of the current database beside it. Counting goes on: the ports' counters start again from
+    the moment of the restore."""
+    cols = backup_tables(path)
+    if not RESTORE_LOCK.acquire(blocking=False):
+        raise ValueError("یک بازگردانی دیگر در جریان است.")
+    try:
+        kept = os.path.join(os.path.dirname(CFG["db"]), f"before-restore-{local_now().strftime('%Y%m%d-%H%M%S')}.db")
+        snapshot(kept)
+        with LOCK:   # no sample in between, or the old table's counts would land on the restored ports
+            c = db()
+            try:
+                c.execute("ATTACH DATABASE ? AS up", (path,))
+                c.execute("BEGIN IMMEDIATE")
+                for t in RESTORE_TABLES:
+                    c.execute(f"DELETE FROM main.{t}")
+                    mine = [r[1] for r in c.execute(f"PRAGMA main.table_info({t})")]
+                    both = [x for x in mine if x in cols.get(t, ())]   # names from this side only; never the file's
+                    if both:
+                        names = ", ".join(f'"{x}"' for x in both)
+                        where = " WHERE port BETWEEN 1 AND 65535" if "port" in both else ""
+                        c.execute(f"INSERT INTO main.{t} ({names}) SELECT {names} FROM up.{t}{where}")
+                c.execute("DELETE FROM port_groups WHERE port NOT IN (SELECT port FROM ports) "
+                          "OR group_id NOT IN (SELECT id FROM groups)")
+                c.execute("DELETE FROM state")
+                c.commit()
+            except BaseException:
+                c.rollback()
+                c.close()
+                drop_file(kept)   # nothing changed, so there is nothing to keep
+                raise
+            c.close()
+            init_db()   # a file from 1.x keeps one group per port in ports.group_id: carried over as at start
+            ports = watched_ports()
+            try:
+                vals = read_counters()
+            except (RuntimeError, ValueError, OSError):
+                vals = {}
+            with db() as c:   # should the table not be remade now, the next sample counts only what came after this
+                c.executemany("INSERT OR REPLACE INTO state (port, rx_last, tx_last) VALUES (?, ?, ?)",
+                              [(p, vals[f"rx_{p}"], vals[f"tx_{p}"]) for p in ports if f"rx_{p}" in vals and f"tx_{p}" in vals])
+            try:
+                build_table(ports)
+                with db() as c:
+                    c.execute("DELETE FROM state")
+                    c.executemany("INSERT INTO state (port, rx_last, tx_last) VALUES (?, 0, 0)", [(p,) for p in ports])
+            except (RuntimeError, OSError) as e:
+                print(f"restore: the counting table was not remade ({e}); the next sample does it", flush=True)
+            LIVE.update(ts=time.time(), ports={})
+        with db() as c:
+            n_ports = c.execute("SELECT COUNT(*) FROM ports").fetchone()[0]
+            n_groups = c.execute("SELECT COUNT(*) FROM groups").fetchone()[0]
+            first, last = c.execute("SELECT MIN(day), MAX(day) FROM usage_day").fetchone()
+        print(f"restored a backup: {n_ports} ports, {n_groups} groups, days {first} to {last}; the data it replaced "
+              f"is in {kept}", flush=True)
+        return {"ok": True, "ports": n_ports, "groups": n_groups, "first_day": first, "last_day": last, "kept": kept}
+    finally:
+        RESTORE_LOCK.release()
+
+
 # ------------------------------------------------------------------ web
 def sign(value):
     return hmac.new(CFG["secret"].encode(), value.encode(), hashlib.sha256).hexdigest()
@@ -1018,6 +1174,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def page(self, html, code=200, err=""):
         return self.send(code, html.replace("{{TITLE}}", CFG["title"]).replace("<!--ERR-->", err), "text/html; charset=utf-8")
 
+    def send_backup(self):
+        try:
+            path = snapshot(scratch_file(".backup-"))
+        except (OSError, sqlite3.Error) as e:
+            return self.send(500, {"error": f"پشتیبان گرفته نشد: {e}"})
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.sqlite3")
+            self.send_header("Content-Length", str(os.path.getsize(path)))
+            self.send_header("Content-Disposition", f'attachment; filename="{backup_name()}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            with open(path, "rb") as f:
+                shutil.copyfileobj(f, self.wfile, 1 << 20)
+        finally:
+            drop_file(path)
+
+    def receive_restore(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if not 0 < n <= BACKUP_MAX:
+            self.close_connection = True   # the body is not read
+            return self.send(413 if n > 0 else 400, {"error": "فایل از ۱ گیگابایت بزرگ‌تر است." if n > 0 else "فایلی نرسید."})
+        path = None
+        try:
+            path = save_upload(self.rfile, n)
+            return self.send(200, restore(path))
+        except ValueError as e:
+            return self.send(400, {"error": str(e)})
+        except (OSError, sqlite3.Error) as e:
+            return self.send(500, {"error": f"بازگردانی نشد: {e}"})
+        finally:
+            if path:
+                drop_file(path)
+
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
@@ -1057,6 +1251,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send(200, system_report(max(1, min(168, int(q.get("hours", 24))))))
             if u.path == "/api/update":
                 return self.send(200, update_state())
+            if u.path == "/api/backup":
+                return self.send_backup()
             if u.path == "/api/config":
                 groups, ports = layout()
                 return self.send(200, {"groups": groups, "ports": ports, "listening": listening_ports(), "palette": PALETTE,
@@ -1084,6 +1280,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.page(LOGIN_HTML, 401, "رمز اشتباه است.")
         if not self.authed() or self.headers.get("X-PM") != "1":
             return self.send(401, {"error": "login"})
+        if u.path == "/api/restore":   # the body is a file, not JSON
+            return self.receive_restore()
         try:
             n = int(self.headers.get("Content-Length") or 0)
             b = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
@@ -1367,6 +1565,11 @@ input[type=color]{width:36px;padding:2px;cursor:pointer}
   <div class="form"><div class="field"><label for="pw_old">رمز فعلی</label><input id="pw_old" type="password" autocomplete="current-password"></div>
    <div class="field"><label for="pw_new">رمز جدید</label><input id="pw_new" type="password" autocomplete="new-password" aria-describedby="pw_h"></div>
    <button class="btn pri" id="pw_btn">ذخیره</button></div><p class="cap" id="pw_h">رمز جدید دست‌کم ۸ نویسه</p></div>
+ <div class="panel"><div class="ph"><h2>پشتیبان</h2><span class="sub">برای بردن گروه‌ها، پورت‌ها و آمار به سرور دیگر</span></div>
+  <div class="row updrow"><div class="txt"><b>گرفتن پشتیبان</b><span>گروه‌ها، پورت‌ها و همهٔ آمار مصرف، در یک فایل <bdi dir="ltr">.db</bdi></span></div>
+   <div class="acts"><button class="btn sm" id="bk_get" type="button">دانلود فایل پشتیبان</button></div></div>
+  <div class="row updrow"><div class="txt"><b>بازگردانی</b><span>گروه‌ها، پورت‌ها و آمار این سرور با محتوای فایل جایگزین می‌شوند</span></div>
+   <div class="acts"><input type="file" id="bk_file" accept=".db,.sqlite,.sqlite3,application/octet-stream" hidden><button class="btn sm" id="bk_pick" type="button">انتخاب فایل…</button></div></div></div>
  <div class="panel"><div class="ph"><h2>به‌روزرسانی</h2><span class="sub" id="upd_sub"></span></div>
   <div class="row updrow"><div class="txt" id="upd_txt"></div><div class="acts"><button class="btn sm" id="upd_check" type="button">بررسی دوباره</button><button class="btn sm pri hide" id="upd_go" type="button"></button></div></div>
   <p class="cap" id="upd_last"></p></div>
@@ -1664,6 +1867,42 @@ $('#upd_badge').onclick=confirmUpd;$('#upd_go').onclick=confirmUpd;
 $('#upd_check').onclick=async()=>{const b=$('#upd_check');b.disabled=true;b.textContent='در حال بررسی…';
   try{UPD=await api('/api/update',{action:'check'});renderUpd();toast(UPD.newer?`نسخهٔ ${UPD.latest} آمده`:UPD.latest?'به‌روز است':'گیت‌هاب جواب نداد')}
   catch(e){if(e)toast(e.message)}b.disabled=false;b.textContent='بررسی دوباره'};
+/* ---------------- backup: the whole database as one file; restore puts its groups, ports and traffic in place ---------------- */
+$('#bk_get').onclick=async()=>{const b=$('#bk_get');b.disabled=true;b.textContent='در حال آماده‌سازی…';
+  try{const r=await fetch('/api/backup',{cache:'no-store'});if(r.status==401){location='/login';return}
+    if(!r.ok){let m='';try{m=(await r.json()).error}catch(e){}throw new Error(m||'پشتیبان گرفته نشد')}
+    const name=(/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition')||'')||[])[1]||'portmon.db';
+    const url=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),60000);toast('فایل پشتیبان دانلود شد')}
+  catch(e){if(e)toast(e.message||'پشتیبان گرفته نشد')}finally{b.disabled=false;b.textContent='دانلود فایل پشتیبان'}};
+$('#bk_pick').onclick=()=>$('#bk_file').click();
+$('#bk_file').onchange=async()=>{const f=$('#bk_file').files[0];$('#bk_file').value='';if(!f)return;
+  let head='';try{head=new TextDecoder().decode(await f.slice(0,15).arrayBuffer())}catch(e){}
+  if(head!=='SQLite format 3')return toast('این فایل پشتیبان portmon نیست');
+  if(f.size>1073741824)return toast('فایل از ۱ گیگابایت بزرگ‌تر است');
+  showDlg(`<h3 class="dh" id="upd_dh">بازگردانی از فایل پشتیبان</h3><div class="db">
+    <p>فایل <bdi>${esc(f.name)}</bdi>، ${nb(f.size)}</p>
+    <p>گروه‌ها، پورت‌ها و آمار مصرفِ این سرور (<bdi>${esc(CFG.host)}</bdi>) پاک می‌شوند و جایشان محتوای فایل می‌نشیند. یک نسخه از وضعیت فعلی روی همین سرور نگه داشته می‌شود.</p>
+    <p>رمز و تنظیمات داشبورد، منابع سرور و «ورودی سرور» مال همین سرورند و دست نمی‌خورند. شمارش پورت‌ها هم بی‌وقفه ادامه دارد.</p></div>
+    <div class="df"><button class="btn" data-x type="button">انصراف</button><button class="btn pri" id="bk_yes" type="button">بله، بازگردانی کن</button></div>`);
+  $('#bk_yes').onclick=()=>restoreFile(f)};
+function restoreFile(f){const d=$('#upd_dlg');
+  const paint=(st,cls,end,more)=>{showDlg(`<h3 class="dh" id="upd_dh">بازگردانی از فایل پشتیبان</h3><div class="db">
+    <p class="st ${cls||''}" role="status">${end?'':'<i class="spin" aria-hidden="true"></i>'}<span>${st}</span></p>${more||''}</div>
+    ${end?'<div class="df"><button class="btn" data-x type="button">بستن</button></div>':''}`);
+    d.oncancel=end?null:e=>e.preventDefault()};   /* Esc does not hide a restore halfway */
+  const x=new XMLHttpRequest();x.open('POST','/api/restore');x.setRequestHeader('X-PM','1');x.setRequestHeader('Content-Type','application/octet-stream');
+  x.upload.onprogress=e=>{if(e.lengthComputable&&e.loaded<e.total)paint(`در حال فرستادن فایل… ${fa(Math.floor(e.loaded*100/e.total))}٪`)};
+  x.upload.onload=()=>paint('فایل رسید؛ در حال بازگردانی…');
+  x.onerror=()=>paint('اتصال قطع شد و فایل کامل نرسید. چیزی عوض نشد؛ دوباره امتحان کنید.','bad',true);
+  x.onload=async()=>{if(x.status==401){location='/login';return}let j={};try{j=JSON.parse(x.responseText)}catch(e){}
+    if(x.status!=200)return paint(esc(j.error||`بازگردانی نشد (کد ${fa(x.status)})`)+(x.status==400||x.status==413?' چیزی عوض نشد.':''),'bad',true);
+    const day=d=>DF({year:'numeric',month:'long',day:'numeric'}).format(D(d));
+    paint(`بازگردانی شد: ${fa(j.ports)} پورت و ${fa(j.groups)} گروه`+(!j.first_day?'، بی آمار مصرف'
+      :j.first_day==j.last_day?`، با آمار ${day(j.first_day)}`:`، با آمار ${day(j.first_day)} تا ${day(j.last_day)}`),'',true,
+      `<p>داده‌ای که جایش نشست در این فایل روی سرور مانده:</p><pre class="log">${esc(j.kept)}</pre>`);
+    try{await loadCfg();await load()}catch(e){}};
+  paint('در حال فرستادن فایل…');x.send(f)}
 (async()=>{await loadCfg();await load();loadUpd(true);setInterval(()=>{if(document.hidden)return;TAB=='sys'?loadSys():TAB=='rep'?load():0},60000);
   setInterval(()=>{if(!document.hidden&&!WATCHING)loadUpd()},30*60000)})();
 </script></body></html>"""
